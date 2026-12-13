@@ -1,0 +1,9 @@
+# Build output
+/target/
+
+# Editor / OS clutter
+.vscode/
+.idea/
+*.swp
+.DS_Store
+Thumbs.db
