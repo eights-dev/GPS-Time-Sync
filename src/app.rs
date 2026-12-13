@@ -30,8 +30,12 @@ pub struct App {
     log_h: f32,
     /// Content height last frame, to fit the window when sections are collapsed/expanded.
     last_content_h: f32,
-    /// Content height the window was last fitted to (NaN = not fitted yet).
-    fitted_for: f32,
+    /// Open state of [satellites, clock sync, settings, log] last frame.
+    last_open: Option<[bool; 4]>,
+    /// A section was opened/closed: fit the window once its animation finishes.
+    fit_pending: bool,
+    /// Satellite panel layout (stacked when narrow), with hysteresis.
+    sats_stacked: bool,
 }
 
 impl App {
@@ -76,7 +80,9 @@ impl App {
             log_text: (u64::MAX, String::new()),
             log_h: MIN_LOG_H,
             last_content_h: 0.0,
-            fitted_for: f32::NAN,
+            last_open: None,
+            fit_pending: false,
+            sats_stacked: false,
         }
     }
 
@@ -207,18 +213,18 @@ impl eframe::App for App {
             let out = egui::ScrollArea::vertical().auto_shrink([false, false]).show(ui, |ui| {
                 self.status_ui(ui);
                 ui.add_space(4.0);
-                self.sats_ui(ui);
+                let sats = self.sats_ui(ui);
                 ui.add_space(4.0);
-                self.sync_ui(ui);
+                let sync = self.sync_ui(ui);
                 ui.add_space(4.0);
-                self.settings_ui(ui);
+                let settings = self.settings_ui(ui);
                 ui.add_space(4.0);
-                let log_open = self.log_ui(ui);
+                let log = self.log_ui(ui);
                 // Real content extent (min_rect would report at least the viewport height).
-                (log_open, ui.cursor().min.y - ui.max_rect().min.y)
+                ([sats, sync, settings, log], ui.cursor().min.y - ui.max_rect().min.y)
             });
-            let (log_open, content_h) = out.inner;
-            self.layout_fit(&ctx, view_h, content_h, log_open);
+            let (open, content_h) = out.inner;
+            self.layout_fit(&ctx, view_h, content_h, open);
         });
         self.commit_settings();
     }
@@ -227,37 +233,43 @@ impl eframe::App for App {
 impl App {
     /// Removes dead space at the bottom of the window:
     /// * Log open: the log box absorbs whatever height is left over.
-    /// * Log closed: when a section is collapsed/expanded, the window is resized to fit.
-    ///   Only on content changes, so it never fights the user dragging the window edge.
-    fn layout_fit(&mut self, ctx: &egui::Context, view_h: f32, content_h: f32, log_open: bool) {
+    /// * Log closed: the window is resized to fit, but only right after the user opens or
+    ///   closes a section. Width changes (dragging the window edge) never resize the window.
+    fn layout_fit(&mut self, ctx: &egui::Context, view_h: f32, content_h: f32, open: [bool; 4]) {
         let stable = (content_h - self.last_content_h).abs() < 0.5; // e.g. collapse animation finished
         self.last_content_h = content_h;
-        if log_open {
+        if self.last_open.is_some_and(|prev| prev != open) {
+            self.fit_pending = true;
+        }
+        self.last_open = Some(open);
+
+        if open[3] {
+            // Log open: let it fill the leftover height (never changes the window size).
             let others = content_h - self.log_h;
             let want = (view_h - others).max(MIN_LOG_H).floor();
             if (want - self.log_h).abs() >= 1.0 {
                 self.log_h = want;
                 ctx.request_repaint();
             }
-            self.fitted_for = f32::NAN; // refit whenever the log gets closed
+            self.fit_pending = false;
+            return;
+        }
+        if !self.fit_pending {
             return;
         }
         if !stable {
-            ctx.request_repaint(); // check again once the animation settles
+            ctx.request_repaint(); // wait for the open/close animation to finish
             return;
         }
+        self.fit_pending = false;
         let spare = view_h - content_h;
-        // Only when the content changed since the last fit: a window the user resized by hand
-        // (content unchanged) is left alone.
-        let refit = self.fitted_for.is_nan() || (content_h - self.fitted_for).abs() > 2.0;
-        if spare.abs() > 2.0 && refit {
+        if spare.abs() > 2.0 {
             let (inner, monitor) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().monitor_size));
             if let Some(inner) = inner {
                 let max_h = monitor.map(|m| m.y * 0.9).unwrap_or(f32::MAX);
                 let h = (inner.height() - spare).clamp(200.0, max_h);
                 ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(inner.width(), h)));
             }
-            self.fitted_for = content_h;
         }
     }
 }
@@ -422,10 +434,13 @@ fn constellation_color(c: Constellation) -> Color32 {
 impl App {
     /// Signal-strength bars and a sky plot from GSV/GSA data (works with any NMEA receiver).
     /// Side by side when the window is wide, stacked when narrow; everything scales to fit.
-    fn sats_ui(&self, ui: &mut egui::Ui) {
+    fn sats_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let sats = lock(&self.shared).gps.visible_sats();
         let used = sats.iter().filter(|s| s.3).count();
+        // Fixed id: the title includes live counts, and egui would otherwise treat every new
+        // count as a new (default-open) section, re-opening it after the user collapsed it.
         egui::CollapsingHeader::new(format!("Satellites ({} in view, {used} used)", sats.len()))
+            .id_salt("section_satellites")
             .default_open(true)
             .show(ui, |ui| {
                 if sats.is_empty() {
@@ -434,7 +449,14 @@ impl App {
                 }
                 let avail = ui.available_width();
                 let gap = ui.spacing().item_spacing.x;
-                if avail >= 430.0 {
+                // Hysteresis: switch layouts at different widths depending on direction, so a
+                // scrollbar appearing/disappearing near the threshold can't flip it back and forth.
+                self.sats_stacked = if self.sats_stacked {
+                    avail < 460.0
+                } else {
+                    avail < 420.0
+                };
+                if !self.sats_stacked {
                     let sky = (avail * 0.34).min(170.0);
                     ui.horizontal(|ui| {
                         sky_plot(ui, &sats, sky);
@@ -460,7 +482,9 @@ impl App {
                             .small(),
                     );
                 });
-            });
+            })
+            .body_returned
+            .is_some()
     }
 
     fn status_ui(&self, ui: &mut egui::Ui) {
@@ -635,8 +659,11 @@ impl App {
         }
     }
 
-    fn sync_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Clock sync").default_open(true).show(ui, |ui| {
+    fn sync_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        egui::CollapsingHeader::new("Clock sync")
+            .id_salt("section_clock_sync")
+            .default_open(true)
+            .show(ui, |ui| {
             ui.checkbox(&mut self.edit.auto_sync, "Update the system clock automatically");
             ui.add_enabled(self.edit.auto_sync, egui::Checkbox::new(&mut self.edit.hold_enabled, format!("Hold within ±{HOLD_LIMIT_MS} ms continuously (drift correction)")))
                 .on_hover_text(format!(
@@ -719,11 +746,16 @@ impl App {
                     }
                 }
             }
-        });
+            })
+            .body_returned
+            .is_some()
     }
 
-    fn settings_ui(&mut self, ui: &mut egui::Ui) {
-        egui::CollapsingHeader::new("Settings").default_open(false).show(ui, |ui| {
+    fn settings_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let open = egui::CollapsingHeader::new("Settings")
+            .id_salt("section_settings")
+            .default_open(false)
+            .show(ui, |ui| {
             ui.spacing_mut().item_spacing.y = 5.0;
             row(ui, "GPS port", |ui| {
                 ui.horizontal_wrapped(|ui| {
@@ -803,16 +835,20 @@ impl App {
                 .small()
                 .weak(),
             );
-        });
+            })
+            .body_returned
+            .is_some();
         if self.edit.ntp_server.trim().is_empty() {
             self.edit.ntp_server = "pool.ntp.org".into();
         }
+        open
     }
 
     /// Returns whether the log section is expanded.
     fn log_ui(&mut self, ui: &mut egui::Ui) -> bool {
         let log_h = self.log_h;
         egui::CollapsingHeader::new("Log")
+            .id_salt("section_log")
             .default_open(true)
             .show(ui, |ui| {
                 {

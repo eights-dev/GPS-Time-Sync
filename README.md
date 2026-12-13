@@ -154,7 +154,7 @@ FT8 and FT4 transmit in fixed time slots (15 s and 7.5 s). Decoding works with t
 
 The window can be resized freely. Every section reflows, and the satellite view switches to a stacked layout when narrow. The **Satellites**, **Clock sync**, **Settings** and **Log** sections collapse:
 - **Log open:** the log box fills whatever height is left.
-- **Log collapsed:** the window shrinks to fit its contents.
+- **Log collapsed:** the window shrinks or grows to fit its contents when you open or close a section. Resizing the window yourself never changes it back.
 
 The Hide/Quit buttons stay pinned to the bottom edge.
 
