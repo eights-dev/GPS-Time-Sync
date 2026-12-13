@@ -273,6 +273,15 @@ gps-time-sync --adjust-by <nanoseconds> privileged helper: step the clock by an 
                                         (used through sudo on macOS/Linux; see Permissions)
 ```
 
+## Need To Know
+
+These binaries aren't code-signed, which is normal for small open-source projects:
+
+- **Windows:** SmartScreen may show "Windows protected your PC". Click More info → Run anyway. The UAC administrator prompt is expected.
+- **MacOS:** Gatekeeper blocks unsigned downloads at first. Right-click the file, choose Open, then Open again; or run xattr -d com.apple.quarantine gps-time-sync-macos-arm64. Also run chmod +x on it.
+- **Linux:** run chmod +x gps-time-sync-linux-x86_64, plus the setcap step from the README.
+
+
 ## Project layout
 
 ```text
