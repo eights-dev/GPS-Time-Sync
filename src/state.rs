@@ -8,12 +8,18 @@ use std::time::{Duration, Instant};
 
 pub type SharedRef = Arc<Mutex<Shared>>;
 
-/// The clock is kept within this many ms of the reference (GPS or NTP).
-pub const HOLD_LIMIT_MS: f64 = 10.0;
-/// The hold corrects once the offset reaches half the limit, leaving margin for jitter.
-pub const STEP_THRESHOLD_NS: i64 = (HOLD_LIMIT_MS * 1e6 / 2.0) as i64;
-/// Scheduled full syncs realign the clock whenever it is at least this far off.
-pub const FINE_SYNC_NS: i64 = 1_000_000;
+// Clock-discipline policy, built around WSJT-X / FT8 / FT4 requirements:
+// keep within ±0.3 s of UTC, time always advancing smoothly, no steps during decoding.
+
+/// Target: the clock is kept well inside this (FT8 decodes best within ±0.3 s).
+pub const FT8_TARGET_MS: f64 = 300.0;
+/// Offsets below this are slewed (clock runs ≤0.05 % fast/slow). Above it, one step is
+/// made, timed just after an FT8/FT4 cycle boundary.
+pub const STEP_THRESHOLD_NS: i64 = 200_000_000;
+/// At or above this FT8 can't decode anyway, so the step is made immediately.
+pub const STEP_NOW_NS: i64 = 1_000_000_000;
+/// Offsets smaller than this are left alone (no point adjusting for less than 1 ms).
+pub const DEADBAND_NS: i64 = 1_000_000;
 
 /// Whether the window is shown. Background threads only ask for repaints when it is:
 /// a hidden window has nothing to redraw (and some platforms would still paint it).
@@ -169,10 +175,14 @@ impl Default for GpsStatus {
     }
 }
 
-/// Samples kept for drift (frequency) estimation.
-const DRIFT_WINDOW: Duration = Duration::from_secs(120);
-/// Recent samples used for the current offset.
+/// How long timing samples are kept.
+const DRIFT_WINDOW: Duration = Duration::from_secs(30);
+/// Recent samples used for outlier rejection and the lock check.
 const OFFSET_WINDOW: Duration = Duration::from_secs(20);
+/// Samples used for the current offset (seconds).
+const OFFSET_WINDOW_S: f64 = 8.0;
+/// Samples used for the current clock rate (seconds).
+const RATE_WINDOW_S: f64 = 20.0;
 const MIN_SAMPLES: usize = 3;
 const OUTLIER_NS: i64 = 100_000_000;
 
@@ -180,11 +190,8 @@ const OUTLIER_NS: i64 = 100_000_000;
 pub struct GpsEstimate {
     /// GPS time minus system time right now (ns). Positive = system clock is behind.
     pub offset_ns: i64,
-    pub samples: usize,
     /// Standard deviation of the per-second measurements around the fit (timing jitter).
     pub jitter_ns: i64,
-    /// System clock frequency error in ppm (positive = clock runs slow), when measurable.
-    pub drift_ppm: Option<f64>,
 }
 
 impl GpsStatus {
@@ -294,33 +301,28 @@ impl GpsStatus {
         let m0 = median(&recent);
         let inliers: Vec<(f64, i64)> = pts.into_iter().filter(|(_, o)| (o - m0).abs() <= OUTLIER_NS).collect();
 
-        // Drift: least-squares slope, only with enough span to be meaningful.
-        let span = inliers.first().map(|f| -f.0).unwrap_or(0.0);
-        let slope_ns_per_s = if inliers.len() >= 20 && span >= 30.0 {
-            let n = inliers.len() as f64;
-            let mt = inliers.iter().map(|p| p.0).sum::<f64>() / n;
-            let mo = inliers.iter().map(|p| p.1 as f64).sum::<f64>() / n;
+        // Rate over the last 20 s only: the clock's rate changes whenever a slew starts or
+        // ends, so a longer fit would mix rates and bias the projected offset.
+        let rate_pts: Vec<(f64, i64)> = inliers.iter().copied().filter(|(t, _)| -t < RATE_WINDOW_S).collect();
+        let span = rate_pts.first().map(|f| -f.0).unwrap_or(0.0);
+        let slope = if rate_pts.len() >= 6 && span >= 5.0 {
+            let n = rate_pts.len() as f64;
+            let mt = rate_pts.iter().map(|p| p.0).sum::<f64>() / n;
+            let mo = rate_pts.iter().map(|p| p.1 as f64).sum::<f64>() / n;
             let (mut sxy, mut sxx) = (0.0, 0.0);
-            for (t, o) in &inliers {
+            for (t, o) in &rate_pts {
                 sxy += (t - mt) * (*o as f64 - mo);
                 sxx += (t - mt) * (t - mt);
             }
-            (sxx > 0.0).then(|| sxy / sxx)
+            if sxx > 0.0 { sxy / sxx } else { 0.0 }
         } else {
-            None
-        };
-        let slope = slope_ns_per_s.unwrap_or(0.0);
-        // Until the drift rate is known, use only the last few seconds to limit lag.
-        let window = if slope_ns_per_s.is_some() {
-            OFFSET_WINDOW.as_secs_f64()
-        } else {
-            6.0
+            0.0
         };
 
-        // Project recent samples to now and take the median.
+        // Offset: the last few seconds of samples, each projected to "now", median.
         let mut proj: Vec<i64> = inliers
             .iter()
-            .filter(|(t, _)| -t < window)
+            .filter(|(t, _)| -t < OFFSET_WINDOW_S)
             .map(|(t, o)| (*o as f64 - slope * t) as i64)
             .collect();
         if proj.len() < MIN_SAMPLES {
@@ -328,12 +330,19 @@ impl GpsStatus {
         }
         proj.sort_unstable();
         let offset = median(&proj);
-        let var = proj.iter().map(|p| ((p - offset) as f64).powi(2)).sum::<f64>() / proj.len() as f64;
+        // Jitter: scatter of the 20 s of samples around the fitted line.
+        let resid: Vec<f64> = rate_pts
+            .iter()
+            .map(|(t, o)| *o as f64 - slope * t - offset as f64)
+            .collect();
+        let var = if resid.is_empty() {
+            0.0
+        } else {
+            resid.iter().map(|r| r * r).sum::<f64>() / resid.len() as f64
+        };
         Some(GpsEstimate {
             offset_ns: offset,
-            samples: proj.len(),
             jitter_ns: var.sqrt() as i64,
-            drift_ppm: slope_ns_per_s.map(|s| s / 1000.0),
         })
     }
 }
@@ -381,32 +390,48 @@ pub struct NtpCheck {
     pub latency_ms: f64,
 }
 
-/// Continuous clock-hold (drift correction) state.
+/// Clock-discipline state (shown in the UI, maintained by engine.rs).
 #[derive(Debug, Clone, Default)]
-pub struct Hold {
+pub struct Disc {
+    /// Reference in use right now.
     pub source: Option<Source>,
-    /// Estimated rate at which the offset grows, in ppm (positive = system clock runs slow).
-    pub drift_ppm: Option<f64>,
-    /// When NTP was last polled by the hold loop.
+    /// Latest offset (reference − system): measured every second with GPS, predicted
+    /// between polls with NTP.
+    pub offset_ns: Option<i64>,
+    /// Frequency correction applied to the clock (ppm, + = runs faster). None where the
+    /// OS has no frequency control (macOS).
+    pub freq_ppm: Option<f64>,
+    /// Number of times the frequency has been refined from measurements.
+    pub freq_updates: u32,
+    /// Offset still being slewed out.
+    pub slew_remaining_ns: i64,
+    /// A step waiting for the next safe moment in the FT8/FT4 cycle.
+    pub pending_step_ns: Option<i64>,
+    pub slews: u64,
+    pub steps: u64,
+    /// Sum of all steps (ours and any detected from other programs): keeps GPS samples and
+    /// the jump detector consistent.
+    pub steps_total_ns: i64,
+    /// Sum of all slews started (for NTP prediction between polls).
+    pub slews_total_ns: i64,
+    /// When NTP was last polled.
     pub ntp_ref: Option<Instant>,
-    /// Running total of every correction this app has applied. Lets NTP history be
-    /// expressed as the clock's "natural" (uncorrected) offset for drift fitting.
-    pub total_applied_ns: i64,
-    pub last_step: Option<(DateTime<Local>, Source, i64)>,
-    pub last_step_mono: Option<Instant>,
-    pub corrections: u64,
-    /// Latest residual offset after corrections (what the UI shows as "holding within").
-    pub residual_ns: Option<i64>,
     pub last_error: Option<String>,
+}
+
+impl Disc {
+    /// Total correction actually applied so far (steps + completed part of slews).
+    pub fn applied_ns(&self) -> i64 {
+        self.steps_total_ns + self.slews_total_ns - self.slew_remaining_ns
+    }
 }
 
 pub struct Shared {
     pub settings: Settings,
     pub gps: GpsStatus,
-    pub hold: Hold,
+    pub disc: Disc,
     pub last_sync: Option<SyncRecord>,
     pub next_sync: Instant,
-    pub sync_running: bool,
     pub ntp_check: Option<NtpCheck>,
     pub ntp_check_running: bool,
     pub request_sync: bool,
@@ -421,11 +446,10 @@ impl Shared {
         Self {
             settings,
             gps: GpsStatus::default(),
-            hold: Hold::default(),
+            disc: Disc::default(),
             last_sync: None,
-            // Give the receiver a moment to lock before the first sync.
-            next_sync: Instant::now() + Duration::from_secs(20),
-            sync_running: false,
+            // First correction as soon as GPS or NTP gives a measurement (see engine.rs).
+            next_sync: Instant::now(),
             ntp_check: None,
             ntp_check_running: false,
             request_sync: false,

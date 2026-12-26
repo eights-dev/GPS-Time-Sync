@@ -1,6 +1,6 @@
 use crate::config::Settings;
 use crate::engine::fmt_offset;
-use crate::state::{Conn, Constellation, HOLD_LIMIT_MS, Shared, SharedRef, Source, lock};
+use crate::state::{Conn, Constellation, FT8_TARGET_MS, STEP_THRESHOLD_NS, Shared, SharedRef, lock};
 use crate::tray::{Health, Tray, TrayCmd};
 use crate::{engine, gps, maidenhead};
 use chrono::Utc;
@@ -41,6 +41,7 @@ pub struct App {
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, settings: Settings, visible: bool) -> Self {
         let ctx = cc.egui_ctx.clone();
+        crate::app_icon::apply_native(cc);
         let shared: SharedRef = Arc::new(Mutex::new(Shared::new(settings.clone())));
         lock(&shared).log(format!(
             "Started. Settings: {}",
@@ -98,6 +99,7 @@ impl App {
 
     fn quit(&mut self) {
         let _ = lock(&self.shared).settings.save();
+        crate::clock::release(); // Windows: give the clock rate back to the system
         self.tray.take(); // drop → removes the icon cleanly (no ghost icon on Windows)
         std::process::exit(0);
     }
@@ -109,9 +111,9 @@ impl App {
             return;
         }
         if s.settings.interval_min != self.edit.interval_min {
-            // Keep the schedule anchored to the previous sync.
-            let last = s.next_sync - Duration::from_secs(s.settings.interval_min as u64 * 60);
-            s.next_sync = last + Duration::from_secs(self.edit.interval_min as u64 * 60);
+            // A shorter interval takes effect right away; a longer one after the next correction.
+            let latest = Instant::now() + Duration::from_secs(self.edit.interval_min as u64 * 60);
+            s.next_sync = s.next_sync.min(latest);
         }
         if s.settings.auto_sync != self.edit.auto_sync && self.edit.auto_sync {
             s.next_sync = Instant::now() + Duration::from_secs(2);
@@ -153,6 +155,10 @@ impl App {
 
 impl eframe::App for App {
     /// Runs every frame *and* while the window is hidden (woken by tray events / repaint requests).
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        crate::clock::release();
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
@@ -300,33 +306,45 @@ fn row<R>(ui: &mut egui::Ui, label: impl Into<egui::WidgetText>, add: impl FnOnc
     .inner
 }
 
-/// Is the clock good enough for FT8/FT4 right now? WSJT-X/JTDX decode reliably with the
-/// clock within about ±1 s of UTC (FT8 tolerates up to ~±2 s, FT4 less); we aim far tighter.
+/// Is the clock good enough for FT8/FT4 right now? WSJT-X decodes virtually everything
+/// within ±0.5 s; ±1–2 s degrades sharply (FT4, with 7.5 s cycles, needs ±1 s). We keep it
+/// well inside ±0.3 s.
 fn ft8_status(s: &Shared) -> (Color32, String) {
     if !s.settings.auto_sync {
-        return (WARN, "clock not managed (automatic update is off)".into());
+        return (WARN, "clock not managed (automatic correction is off)".into());
     }
-    if s.hold.last_error.is_some() {
-        return (BAD, "NOT READY – cannot set the clock (see Hold / Log)".into());
+    if let Some(e) = &s.disc.last_error
+        && s.disc.offset_ns.is_none()
+    {
+        return (BAD, format!("NOT READY – {e}"));
     }
-    let since_ok_sync = s
-        .last_sync
-        .as_ref()
-        .filter(|r| r.ok && r.offset_ns.is_some())
-        .map(|r| r.at);
-    match (s.hold.source, s.hold.residual_ns) {
-        (Some(src), Some(r)) if r.abs() < 100_000_000 => (
-            OK,
-            format!(
-                "READY · clock within {} of {src} (WSJT-X/JTDX need < ±1 s)",
-                fmt_offset(r.abs()).trim_start_matches('+')
-            ),
-        ),
-        (Some(src), Some(r)) => (WARN, format!("syncing · clock {} from {src}", fmt_offset(r))),
-        _ => match since_ok_sync {
-            Some(at) => (OK, format!("READY · last synced {}", at.format("%H:%M:%S"))),
-            None => (WARN, "NOT READY yet – waiting for GPS lock or NTP".into()),
-        },
+    match (s.disc.source, s.disc.offset_ns) {
+        (Some(src), Some(o)) => {
+            let ms = (o as f64 / 1e6).abs();
+            let within = fmt_offset(o.abs()).trim_start_matches('+').to_string();
+            if ms < 100.0 {
+                (
+                    OK,
+                    format!(
+                        "READY · clock within {within} of {src} (target ±{:.1} s)",
+                        FT8_TARGET_MS / 1000.0
+                    ),
+                )
+            } else if ms < FT8_TARGET_MS {
+                (OK, format!("READY · clock within {within} of {src}, being corrected"))
+            } else if ms < 1000.0 {
+                (
+                    WARN,
+                    format!("DEGRADED · clock {} from {src}, being corrected", fmt_offset(o)),
+                )
+            } else {
+                (
+                    BAD,
+                    format!("NOT READY · clock {} from {src}, correcting", fmt_offset(o)),
+                )
+            }
+        }
+        _ => (WARN, "NOT READY yet – waiting for GPS lock or NTP".into()),
     }
 }
 
@@ -603,42 +621,46 @@ impl App {
             None => ui.monospace("—"),
         });
 
-        row(ui, "Clock drift", |ui| match s.hold.drift_ppm {
-            Some(d) => ui.monospace(format!("{d:+.1} ppm ({:+.1} ms/hour uncorrected)", d * 3.6)),
-            None => ui.monospace("measuring…"),
+        row(ui, "Drift correction", |ui| {
+            match (s.disc.freq_ppm, s.disc.freq_updates) {
+                (Some(f), 0) => ui.monospace(format!("{f:+.2} ppm (learning the PC clock's drift…)")),
+                (Some(f), n) => ui.monospace(format!(
+                    "{f:+.2} ppm applied to the clock rate ({:+.1} ms/hour), refined {n}×",
+                    f * 3.6
+                )),
+                (None, _) if cfg!(target_os = "macos") => {
+                    ui.monospace("n/a on macOS – drift is slewed out at each correction")
+                }
+                (None, _) => ui.monospace("unavailable"),
+            }
         });
 
-        row(ui, format!("Hold ±{HOLD_LIMIT_MS} ms"), |ui| {
-            if !(s.settings.auto_sync && s.settings.hold_enabled) {
+        row(ui, "Clock correction", |ui| {
+            if !s.settings.auto_sync {
                 return ui.colored_label(ui.visuals().weak_text_color(), "off");
             }
-            if let Some(e) = &s.hold.last_error {
-                return ui.colored_label(BAD, e);
+            if let Some(p) = s.disc.pending_step_ns {
+                return ui.colored_label(
+                    WARN,
+                    format!(
+                        "step of {} scheduled just after the next FT8/FT4 cycle boundary",
+                        fmt_offset(p)
+                    ),
+                );
             }
-            match (s.hold.source, s.hold.residual_ns) {
-                (Some(src), Some(r)) => {
-                    let jitter_ms = est.map(|e| e.jitter_ns as f64 / 1e6).unwrap_or(0.0);
-                    let (c, note) = if src == Source::Gps && jitter_ms > HOLD_LIMIT_MS {
-                        (
-                            WARN,
-                            format!(" · GPS jitter ±{jitter_ms:.1} ms is too high to guarantee ±{HOLD_LIMIT_MS} ms"),
-                        )
-                    } else if src == Source::Ntp {
-                        (WARN, " · NTP-based, estimated between polls".to_string())
-                    } else {
-                        (OK, String::new())
-                    };
-                    let n = s.hold.corrections;
-                    ui.colored_label(
-                        c,
-                        format!(
-                            "{src}: {} now · {n} correction{}{note}",
-                            fmt_offset(r),
-                            if n == 1 { "" } else { "s" }
-                        ),
-                    )
-                }
-                _ => ui.colored_label(WARN, "waiting for GPS lock or NTP"),
+            let counts = format!("{} slews, {} steps since start", s.disc.slews, s.disc.steps);
+            if s.disc.slew_remaining_ns.abs() >= 100_000 {
+                ui.colored_label(
+                    OK,
+                    format!(
+                        "slewing {} (smooth – time keeps running forward) · {counts}",
+                        fmt_offset(s.disc.slew_remaining_ns)
+                    ),
+                )
+            } else if s.disc.source.is_some() {
+                ui.colored_label(OK, format!("steady · {counts}"))
+            } else {
+                ui.colored_label(WARN, "waiting for GPS lock or NTP")
             }
         });
 
@@ -664,29 +686,33 @@ impl App {
             .id_salt("section_clock_sync")
             .default_open(true)
             .show(ui, |ui| {
-            ui.checkbox(&mut self.edit.auto_sync, "Update the system clock automatically");
-            ui.add_enabled(self.edit.auto_sync, egui::Checkbox::new(&mut self.edit.hold_enabled, format!("Hold within ±{HOLD_LIMIT_MS} ms continuously (drift correction)")))
-                .on_hover_text(format!(
-                    "Checks the clock every second and corrects it once it is {} ms off.\nWithout GPS lock: NTP every 64 s plus drift compensation in between.",
-                    HOLD_LIMIT_MS / 2.0
-                ));
+            ui.checkbox(&mut self.edit.auto_sync, "Keep the system clock corrected automatically");
             ui.horizontal_wrapped(|ui| {
-                ui.label("Full sync every");
+                ui.label("Correct every");
                 ui.spacing_mut().slider_width = (ui.available_width() - 70.0).clamp(60.0, 180.0);
                 ui.add(egui::Slider::new(&mut self.edit.interval_min, 1..=30).suffix(" min").integer());
             });
 
+            ui.add(
+                egui::Label::new(
+                    RichText::new(format!(
+                        "WSJT-X friendly: drift is cancelled by adjusting the clock rate, and offsets are slewed \
+                         (the clock runs ≤0.05 % fast or slow), so time never jumps. Only an error over {} ms is \
+                         stepped, once, just after an FT8/FT4 cycle boundary.",
+                        STEP_THRESHOLD_NS / 1_000_000
+                    ))
+                    .small()
+                    .weak(),
+                )
+                .wrap(),
+            );
+
             let mut s = lock(&self.shared);
-            if s.sync_running {
-                ui.horizontal(|ui| {
-                    ui.spinner();
-                    ui.label("Syncing…");
-                });
-            } else if s.settings.auto_sync {
+            if s.settings.auto_sync {
                 let left = s.next_sync.saturating_duration_since(Instant::now()).as_secs();
-                ui.label(format!("Next sync in {:02}:{:02}", left / 60, left % 60));
+                ui.label(format!("Next correction in {:02}:{:02}", left / 60, left % 60));
             } else {
-                ui.label(RichText::new("Automatic sync is off").weak());
+                ui.label(RichText::new("Automatic correction is off").weak());
             }
             if let Some(r) = &s.last_sync {
                 ui.horizontal_wrapped(|ui| {
@@ -696,7 +722,7 @@ impl App {
             }
 
             ui.horizontal_wrapped(|ui| {
-                if ui.add_enabled(!s.sync_running, egui::Button::new("Sync now")).clicked() {
+                if ui.button("Correct now").on_hover_text("Measure and correct now (smoothly)").clicked() {
                     s.request_sync = true;
                 }
                 if ui

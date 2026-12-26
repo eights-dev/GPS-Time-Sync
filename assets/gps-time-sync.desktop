@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=GPS Time Sync
+GenericName=GPS Clock Sync
+Comment=Keep the system clock accurate from a USB GPS receiver, with NTP fallback
+Exec=gps-time-sync
+Icon=gps-time-sync
+Terminal=false
+Categories=Utility;HamRadio;
+Keywords=GPS;NTP;time;clock;FT8;FT4;WSJT-X;JTDX;ham;
+StartupWMClass=gps-time-sync

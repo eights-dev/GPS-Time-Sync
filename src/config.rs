@@ -7,7 +7,8 @@ pub struct Settings {
     /// Serial port name; empty = auto-detect.
     pub port: String,
     pub baud: u32,
-    /// Minutes between clock updates (1–30).
+    /// Minutes between clock corrections (1–30). The offset is measured continuously, but
+    /// the clock is only adjusted (smoothly) at this interval.
     pub interval_min: u32,
     /// Automatic periodic syncing on/off.
     pub auto_sync: bool,
@@ -17,8 +18,6 @@ pub struct Settings {
     /// Receiver/adapter dependent; calibrate with "Compare with NTP".
     pub latency_ms: f64,
     pub start_hidden: bool,
-    /// Continuously correct drift so the clock stays within HOLD_LIMIT of the reference.
-    pub hold_enabled: bool,
     /// How often (seconds) raw NMEA from the receiver is written to the log.
     pub nmea_log_secs: u32,
     /// Detect u-blox receivers (UBX MON-VER) and configure them for timing.
@@ -40,7 +39,6 @@ impl Default for Settings {
             ntp_server: "pool.ntp.org".into(),
             latency_ms: 0.0,
             start_hidden: false,
-            hold_enabled: true,
             nmea_log_secs: 10,
             ublox_configure: true,
             ublox_stationary: true,

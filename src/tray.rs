@@ -39,7 +39,7 @@ impl Tray {
     /// (i.e. from eframe's app-creation closure) for macOS / Windows.
     pub fn create(ctx: eframe::egui::Context, tx: Sender<TrayCmd>) -> Result<Self, String> {
         let toggle = MenuItem::new("Show / Hide window", true, None);
-        let sync = MenuItem::new("Sync clock now", true, None);
+        let sync = MenuItem::new("Correct clock now", true, None);
         let quit = MenuItem::new("Quit", true, None);
         let menu = Menu::new();
         menu.append_items(&[&toggle, &sync, &PredefinedMenuItem::separator(), &quit])
