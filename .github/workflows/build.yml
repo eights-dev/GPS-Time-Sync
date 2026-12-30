@@ -40,10 +40,61 @@ jobs:
           name: ${{ matrix.asset }}
           path: ${{ matrix.asset }}
 
-  # Pushing a tag like v0.1.0 publishes a GitHub Release with all three binaries.
+  # Mobile app (Flutter). `flutter create` adds the standard platform scaffolding around
+  # the files in mobile/ (it never overwrites existing files).
+  mobile-android:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter create --org com.gpstimesync --project-name gps_time_sync --platforms=android,ios .
+      - run: flutter pub get
+      - run: dart run flutter_launcher_icons
+      - run: flutter analyze --no-fatal-infos
+      - run: flutter test
+      - run: flutter build apk --release
+      - run: cp build/app/outputs/flutter-apk/app-release.apk gps-time-sync-android.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gps-time-sync-android.apk
+          path: mobile/gps-time-sync-android.apk
+
+  mobile-ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: mobile
+    steps:
+      - uses: actions/checkout@v4
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+      - run: flutter create --org com.gpstimesync --project-name gps_time_sync --platforms=android,ios .
+      - run: flutter pub get
+      - run: dart run flutter_launcher_icons
+      # Unsigned build: proves it compiles. Install on a device by building from Xcode with your Apple ID.
+      - run: flutter build ios --release --no-codesign
+      - run: cd build/ios/iphoneos && zip -qr ../../../gps-time-sync-ios-unsigned.zip Runner.app
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gps-time-sync-ios-unsigned.zip
+          path: mobile/gps-time-sync-ios-unsigned.zip
+
+  # Pushing a tag like v0.1.0 publishes a GitHub Release with all binaries.
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: build
+    needs: [build, mobile-android, mobile-ios]
     runs-on: ubuntu-latest
     permissions:
       contents: write

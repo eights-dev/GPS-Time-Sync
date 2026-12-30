@@ -69,6 +69,9 @@ pub struct GpsStatus {
     pub lat: Option<f64>,
     pub lon: Option<f64>,
     pub altitude_m: Option<f64>,
+    /// Speed over ground (km/h) and course over ground (degrees true).
+    pub speed_kmh: Option<f64>,
+    pub course_deg: Option<f64>,
     pub gps_time: Option<NaiveDateTime>,
     pub warning: Option<String>,
     pub samples: VecDeque<TimeSample>,
@@ -163,6 +166,8 @@ impl Default for GpsStatus {
             lat: None,
             lon: None,
             altitude_m: None,
+            speed_kmh: None,
+            course_deg: None,
             gps_time: None,
             warning: None,
             samples: VecDeque::new(),

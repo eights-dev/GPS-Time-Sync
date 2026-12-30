@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- USB vendors of common GPS dongles / USB-serial chips (decimal vendor IDs). Other
+     devices can still be connected from the app's GPS source card. -->
+<resources>
+    <usb-device vendor-id="5446" />  <!-- 0x1546 u-blox (VK-162, VK-172, G-Mouse …) -->
+    <usb-device vendor-id="1659" />  <!-- 0x067B Prolific PL2303 (BU-353 …) -->
+    <usb-device vendor-id="4292" />  <!-- 0x10C4 Silicon Labs CP210x -->
+    <usb-device vendor-id="6790" />  <!-- 0x1A86 WCH CH340/CH341 -->
+    <usb-device vendor-id="1027" />  <!-- 0x0403 FTDI -->
+</resources>

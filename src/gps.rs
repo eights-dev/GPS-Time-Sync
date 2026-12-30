@@ -655,6 +655,8 @@ fn handle(sentence: Sentence, raw: &str, shared: &SharedRef, rc: &mut ReadCtx) {
                     g.lat = Some(lat);
                     g.lon = Some(lon);
                 }
+                g.speed_kmh = r.speed_kn.map(|k| k * 1.852);
+                g.course_deg = r.course_deg;
             }
             if let Some(dt) = r.datetime() {
                 g.gps_time = Some(dt);

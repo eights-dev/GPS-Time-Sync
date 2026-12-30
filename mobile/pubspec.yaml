@@ -1,0 +1,34 @@
+name: gps_time_sync
+description: >-
+  GPS Time Sync for phones and tablets: GPS time and device clock check, position,
+  Maidenhead grid, UTM, course/speed, compass azimuth and beam heading. Monitor only.
+publish_to: none
+version: 0.2.0+1
+
+environment:
+  sdk: ">=3.5.0 <4.0.0"
+
+dependencies:
+  flutter:
+    sdk: flutter
+  shared_preferences: ^2.3.0
+  # Android USB host serial (CDC-ACM, PL2303, CH34x, CP210x, FTDI). Not used on iOS.
+  # 0.6.0+ bundles the drivers; 0.5.x needed the shut-down jcenter repository.
+  usb_serial: ^0.6.0
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  flutter_launcher_icons: ^0.14.0
+
+flutter:
+  uses-material-design: true
+
+# `dart run flutter_launcher_icons` makes the app icons from the desktop app's icon.
+flutter_launcher_icons:
+  android: true
+  ios: true
+  image_path: "../assets/icon-1024.png"
+  remove_alpha_ios: true
+  background_color_ios: "#1C1C1C"

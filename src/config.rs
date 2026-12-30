@@ -26,6 +26,8 @@ pub struct Settings {
     pub ublox_stationary: bool,
     /// u-blox 7 constellation: "unchanged", "gps" (GPS+QZSS+SBAS) or "glonass".
     pub ublox_gnss: String,
+    /// Beam-heading target: a grid square or "lat, lon".
+    pub target: String,
 }
 
 impl Default for Settings {
@@ -43,6 +45,7 @@ impl Default for Settings {
             ublox_configure: true,
             ublox_stationary: true,
             ublox_gnss: "unchanged".into(),
+            target: String::new(),
         }
     }
 }

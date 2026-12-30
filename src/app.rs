@@ -2,7 +2,7 @@ use crate::config::Settings;
 use crate::engine::fmt_offset;
 use crate::state::{Conn, Constellation, FT8_TARGET_MS, STEP_THRESHOLD_NS, Shared, SharedRef, lock};
 use crate::tray::{Health, Tray, TrayCmd};
-use crate::{engine, gps, maidenhead};
+use crate::{engine, geo, gps, maidenhead};
 use chrono::Utc;
 use eframe::egui::{self, Color32, RichText};
 use std::sync::mpsc::{Receiver, channel};
@@ -31,7 +31,7 @@ pub struct App {
     /// Content height last frame, to fit the window when sections are collapsed/expanded.
     last_content_h: f32,
     /// Open state of [satellites, clock sync, settings, log] last frame.
-    last_open: Option<[bool; 4]>,
+    last_open: Option<[bool; 5]>,
     /// A section was opened/closed: fit the window once its animation finishes.
     fit_pending: bool,
     /// Satellite panel layout (stacked when narrow), with hysteresis.
@@ -221,13 +221,18 @@ impl eframe::App for App {
                 ui.add_space(4.0);
                 let sats = self.sats_ui(ui);
                 ui.add_space(4.0);
+                let beam = self.beam_ui(ui);
+                ui.add_space(4.0);
                 let sync = self.sync_ui(ui);
                 ui.add_space(4.0);
                 let settings = self.settings_ui(ui);
                 ui.add_space(4.0);
                 let log = self.log_ui(ui);
                 // Real content extent (min_rect would report at least the viewport height).
-                ([sats, sync, settings, log], ui.cursor().min.y - ui.max_rect().min.y)
+                (
+                    [sats, beam, sync, settings, log],
+                    ui.cursor().min.y - ui.max_rect().min.y,
+                )
             });
             let (open, content_h) = out.inner;
             self.layout_fit(&ctx, view_h, content_h, open);
@@ -241,7 +246,7 @@ impl App {
     /// * Log open: the log box absorbs whatever height is left over.
     /// * Log closed: the window is resized to fit, but only right after the user opens or
     ///   closes a section. Width changes (dragging the window edge) never resize the window.
-    fn layout_fit(&mut self, ctx: &egui::Context, view_h: f32, content_h: f32, open: [bool; 4]) {
+    fn layout_fit(&mut self, ctx: &egui::Context, view_h: f32, content_h: f32, open: [bool; 5]) {
         let stable = (content_h - self.last_content_h).abs() < 0.5; // e.g. collapse animation finished
         self.last_content_h = content_h;
         if self.last_open.is_some_and(|prev| prev != open) {
@@ -249,7 +254,7 @@ impl App {
         }
         self.last_open = Some(open);
 
-        if open[3] {
+        if open[4] {
             // Log open: let it fill the leftover height (never changes the window size).
             let others = content_h - self.log_h;
             let want = (view_h - others).max(MIN_LOG_H).floor();
@@ -450,6 +455,65 @@ fn constellation_color(c: Constellation) -> Color32 {
 }
 
 impl App {
+    /// Beam heading and distance from the GPS position to a target station.
+    fn beam_ui(&mut self, ui: &mut egui::Ui) -> bool {
+        let here = {
+            let s = lock(&self.shared);
+            s.gps.lat.zip(s.gps.lon)
+        };
+        egui::CollapsingHeader::new("Beam heading")
+            .id_salt("section_beam")
+            .default_open(true)
+            .show(ui, |ui| {
+                row(ui, "Target", |ui| {
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.edit.target)
+                            .hint_text("grid (EM12, JN58td) or lat, lon")
+                            .desired_width(ui.available_width().min(260.0)),
+                    );
+                });
+                let target = geo::parse_target(&self.edit.target);
+                match (here, target) {
+                    (_, None) if self.edit.target.trim().is_empty() => {
+                        ui.label(RichText::new("Enter a grid square or coordinates to get the beam heading.").weak());
+                    }
+                    (_, None) => {
+                        ui.colored_label(WARN, "Not a grid square (2–8 characters) or \"lat, lon\"");
+                    }
+                    (None, Some(_)) => {
+                        ui.label(RichText::new("Waiting for a GPS position…").weak());
+                    }
+                    (Some(from), Some(to)) => {
+                        let p = geo::path(from, to);
+                        let dist = |km: f64| format!("{km:.0} km ({:.0} mi)", km / 1.609_344);
+                        row(ui, "Short path", |ui| {
+                            ui.monospace(format!(
+                                "{:05.1}° {} · {}",
+                                p.azimuth_sp,
+                                geo::compass_point(p.azimuth_sp),
+                                dist(p.distance_sp_km)
+                            ))
+                        });
+                        row(ui, "Long path", |ui| {
+                            ui.monospace(format!(
+                                "{:05.1}° {} · {}",
+                                p.azimuth_lp,
+                                geo::compass_point(p.azimuth_lp),
+                                dist(p.distance_lp_km)
+                            ))
+                        });
+                        if let Some(g) = maidenhead::locator6(to.0, to.1) {
+                            row(ui, "Target position", |ui| {
+                                ui.monospace(format!("{:.4}°, {:.4}° · {g}", to.0, to.1))
+                            });
+                        }
+                    }
+                }
+            })
+            .body_returned
+            .is_some()
+    }
+
     /// Signal-strength bars and a sky plot from GSV/GSA data (works with any NMEA receiver).
     /// Side by side when the window is wide, stacked when narrow; everything scales to fit.
     fn sats_ui(&mut self, ui: &mut egui::Ui) -> bool {
@@ -530,6 +594,9 @@ impl App {
                 let alt = g.altitude_m.map(|a| format!(" · {a:.0} m")).unwrap_or_default();
                 let stale = if g.valid_fix { "" } else { " (last known)" };
                 ui.add(egui::Label::new(format!("{la:.5}°, {lo:.5}°{alt}{stale}")).wrap());
+                if let Some(u) = geo::utm(la, lo) {
+                    ui.add(egui::Label::new(RichText::new(format!("UTM {u}")).monospace()).wrap());
+                }
             }
         });
         ui.add_space(6.0);
@@ -590,6 +657,17 @@ impl App {
             } else {
                 ui.colored_label(BAD, "No receiver")
             }
+        });
+
+        row(ui, "Course / speed", |ui| match (g.course_deg, g.speed_kmh) {
+            // Below ~1 km/h a GPS course is just noise.
+            (Some(c), Some(v)) if v >= 1.0 => ui.monospace(format!(
+                "{c:05.1}° {} · {v:.1} km/h ({:.1} mph)",
+                geo::compass_point(c),
+                v / 1.609_344
+            )),
+            (_, Some(v)) => ui.monospace(format!("stationary ({v:.1} km/h)")),
+            _ => ui.monospace("—"),
         });
 
         row(ui, "GPS time (UTC)", |ui| {

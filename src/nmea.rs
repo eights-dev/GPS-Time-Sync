@@ -29,6 +29,9 @@ pub struct Rmc {
     pub valid: bool,
     pub lat: Option<f64>,
     pub lon: Option<f64>,
+    /// Speed over ground (knots) and course over ground (degrees true), when moving.
+    pub speed_kn: Option<f64>,
+    pub course_deg: Option<f64>,
 }
 
 impl Rmc {
@@ -96,6 +99,8 @@ pub fn parse(line: &str) -> Option<Sentence> {
                 valid: status_ok && mode_ok,
                 lat: parse_coord(f[3], f[4], 2),
                 lon: parse_coord(f[5], f[6], 3),
+                speed_kn: f[7].parse().ok(),
+                course_deg: f[8].parse().ok(),
             })
         }
         "GGA" if f.len() >= 10 => Sentence::Gga(Gga {
@@ -197,6 +202,7 @@ mod tests {
         assert_eq!(r.datetime().unwrap().to_string(), "2094-03-23 12:35:19");
         assert!((r.lat.unwrap() - 48.1173).abs() < 1e-4);
         assert!((r.lon.unwrap() - 11.516_666).abs() < 1e-4);
+        assert_eq!((r.speed_kn, r.course_deg), (Some(22.4), Some(84.4)));
     }
 
     #[test]

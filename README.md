@@ -1,7 +1,7 @@
 # GPS Time Sync
 
 **Keep your computer's clock accurate using a USB GPS receiver, with automatic NTP fallback.**
-A small, cross-platform desktop app for Windows, macOS and Linux, written in Rust.
+A small, cross-platform desktop app for Windows, macOS and Linux, written in Rust, plus a monitor-only [mobile app](mobile/README.md) for Android and iOS.
 
 ![GPS Time Sync screenshot](docs/screenshot.png)
 
@@ -13,6 +13,7 @@ Precise time matters for digital amateur-radio modes (FT8, FT4, JS8, WSPR), logg
 
 - [Features](#features)
 - [Supported receivers](#supported-receivers)
+- [Mobile app (Android / iOS)](#mobile-app-android--ios)
 - [Download / Build](#download--build)
 - [Permissions (required to set the clock)](#permissions-required-to-set-the-clock)
 - [Using with FT8 / FT4 (WSJT-X, JTDX, MSHV)](#using-with-ft8--ft4-wsjt-x-jtdx-mshv)
@@ -42,6 +43,9 @@ Precise time matters for digital amateur-radio modes (FT8, FT4, JS8, WSPR), logg
 - **FT8 / FT4 readiness indicator:** shows at a glance whether the clock is good enough for WSJT-X/JTDX.
 - **Detects external clock changes:** catches another program changing the time and the PC waking from sleep with a stale clock, then puts the time right.
 - **Maidenhead locator:** a large 6-character grid square (e.g. `EM12is`), plus latitude, longitude and altitude.
+- **UTM coordinates:** zone, band, easting and northing (WGS-84, including the Norway and Svalbard zone exceptions).
+- **Bearing:** course over ground and speed while moving.
+- **Beam heading:** enter a target grid square or lat/lon to get the short-path and long-path azimuth and distance, like a ham beam-heading tool.
 - **Satellite view:** a sky plot and per-satellite signal strength for GPS, SBAS/WAAS, GLONASS, QZSS, Galileo and BeiDou.
 - **u-blox support:** recognizes u-blox receivers (e.g. the u-blox 7 in most USB dongles) and configures them for timing. It won't use GPS time until the receiver confirms its UTC time is valid.
 - **System tray / menu bar:** hides to the Windows system tray or the macOS/Linux menu bar; click the icon to bring it back. The icon is green with GPS lock, amber on NTP, and red on error. Hover over it for the grid square and last sync.
@@ -58,6 +62,18 @@ Precise time matters for digital amateur-radio modes (FT8, FT4, JS8, WSPR), logg
 | **Any NMEA 0183 receiver** on USB serial (Prolific PL2303, SiRF, BU-353, CH340/CP210x/FTDI adapters …) | Standard: RMC/GGA/GSA/GSV/ZDA, any talker ID (GP, GN, GL, GA, BD …), NMEA 2.3 and 4.x |
 
 Baud rates 4800–115200 are auto-detected. USB CDC-ACM devices (most u-blox dongles) work at any baud setting.
+
+## Mobile app (Android / iOS)
+
+[`mobile/`](mobile/README.md) is a Flutter app for phones and tablets. It is **monitor only, and never changes the device clock**: iOS doesn't allow it, and Android only lets system apps do it. It shows:
+- GPS time and the device clock's offset (Android), plus device clock vs NTP and an FT8/FT4 readiness check
+- coordinates, Maidenhead grid square and UTM
+- course and speed
+- compass azimuth (true north)
+- beam heading to a target, with a compass arrow that shows which way to turn
+- satellites (Android)
+
+It uses the **internal GPS first**. On Android a **USB GPS dongle** (USB-OTG) can be used as a backup or on its own. See [mobile/README.md](mobile/README.md) for build steps. The CI workflow builds the Android APK and an unsigned iOS app.
 
 ## Download / Build
 
@@ -202,7 +218,10 @@ The Hide/Quit buttons stay pinned to the bottom edge.
 | Clock offset | GPS time minus system time right now, with measurement jitter |
 | Drift correction | Frequency correction applied to the clock rate (ppm), and how many times it has been refined |
 | Clock correction | *steady*, *slewing* (with the amount left), or *step scheduled*; slew and step counts |
+| Course / speed | Course over ground and speed while moving; *stationary* below 1 km/h |
 | Time source | GPS, NTP fallback, or none, with the reason GPS isn't usable (e.g. *no GPS fix*) |
+
+Below the coordinates is the **UTM** position. The **Beam heading** section takes a target, either a grid square (`EM12`, `JN58td`, 2–8 characters) or `lat, lon` (e.g. `48.86, 2.35` or `33.9S 18.4E`). It shows the short-path and long-path azimuth and distance from your GPS position. The target is remembered between runs.
 
 ## How timing works
 
@@ -334,9 +353,11 @@ src/
 │                  slew (adjtime / Windows rate), step (clock_settime / SetSystemTime / settimeofday)
 ├── state.rs       shared state, GPS offset estimator, policy constants
 ├── maidenhead.rs  6-character Maidenhead locator
+├── geo.rs         UTM, great-circle beam heading and distance, grid → lat/lon, target parsing
 └── config.rs      settings persistence (JSON)
 assets/            app icon: icon.ico (Windows), icon.icns (macOS), PNGs, Linux .desktop file
 tools/make_icons.py  regenerates the icon files
+mobile/            Flutter app for Android / iOS (monitor only), see mobile/README.md
 build.rs           embeds the Windows "requireAdministrator" manifest, app icon and version info
 ```
 
@@ -345,13 +366,13 @@ Built with [egui/eframe](https://github.com/emilk/egui) (OpenGL renderer), [tray
 ## Development
 
 ```bash
-cargo test            # NMEA, UBX framing/splitter, Maidenhead, NTP client (against a fake server)
+cargo test            # NMEA, UBX framing/splitter, Maidenhead, UTM/beam heading, NTP client (fake server)
 cargo clippy --all-targets
 cargo fmt
 cargo run             # debug build (Linux: needs CAP_SYS_TIME or sudo to actually set the clock)
 ```
 
-On every push, the CI workflow builds and tests on Windows, macOS and Linux. Pushing a tag such as `v0.1.0` also creates a GitHub Release with the three binaries attached.
+On every push, the CI workflow builds and tests the desktop app on Windows, macOS and Linux, and builds the mobile app (Android APK, unsigned iOS). Pushing a tag such as `v0.1.0` also creates a GitHub Release with the desktop binaries, the Android APK and the unsigned iOS build attached.
 
 ## License
 

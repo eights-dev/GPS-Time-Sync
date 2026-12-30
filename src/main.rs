@@ -6,6 +6,7 @@ mod app_icon;
 mod clock;
 mod config;
 mod engine;
+mod geo;
 mod gps;
 mod maidenhead;
 mod nmea;
